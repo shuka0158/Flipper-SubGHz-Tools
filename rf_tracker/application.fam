@@ -1,0 +1,12 @@
+App(
+    appid="rf_tracker",
+    name="RF Tracker",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="rf_tracker_app",
+    requires=[],
+    stack_size=2 * 1024,
+    fap_category="Sub-GHz",
+    fap_description="Lock onto a frequency and use RSSI as a hot/cold proximity meter",
+    fap_version="1.0",
+    fap_author="shuka0158",
+)

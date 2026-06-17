@@ -1,0 +1,12 @@
+App(
+    appid="rf_surgeon",
+    name="RF Surgeon",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="rf_surgeon_app",
+    requires=[],
+    stack_size=4 * 1024,
+    fap_category="Sub-GHz",
+    fap_description="Capture raw SubGHz signals, edit pulse durations, replay",
+    fap_version="1.0",
+    fap_author="shuka0158",
+)
