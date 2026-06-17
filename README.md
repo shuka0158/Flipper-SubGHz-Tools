@@ -1,3 +1,5 @@
+# [Don'f forget to star the repo. (Thanks.)]
+
 # flipper-subghz-tools
 
 Two original SubGHz FAP apps for Flipper Zero — not found anywhere else.
