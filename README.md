@@ -1,4 +1,4 @@
-# [Don't forget to star the repo. (Thanks.)]
+# [ Don't forget to star the repo. (Thanks.) ]
 
 # flipper-subghz-tools
 
