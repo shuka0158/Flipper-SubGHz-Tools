@@ -1,16 +1,11 @@
 /**
- * rf_surgeon.c — SubGHz Raw Signal Bit Editor for Flipper Zero
+ * rf_surgeon.c — SubGHz Raw Signal Capture / Edit / Replay for Flipper Zero
  *
- * Flow:
- *   Main Menu → Frequency Select → Capture (async RX, auto-stop on silence)
- *             → Edit (scroll + adjust individual pulse durations)
- *             → Transmit (replay on same frequency)
- *
- * Pulse format: alternating HIGH/LOW durations in microseconds.
- * Even index = HIGH (carrier), odd index = LOW (silence).
+ * Capture → Edit pulses (µs precision) → Replay.
+ * Save/load .sub files, configurable repeat count.
  *
  * Build:  ufbt build  (inside rf_surgeon/)
- * Install: ufbt launch  or copy .fap to SD:/apps/Sub-GHz/
+ * Install: copy .fap to SD:/apps/Sub-GHz/
  */
 
 #include <furi.h>
@@ -20,140 +15,196 @@
 #include <gui/view_dispatcher.h>
 #include <gui/scene_manager.h>
 #include <gui/modules/submenu.h>
+#include <gui/modules/popup.h>
+#include <gui/modules/number_input.h>
 #include <notification/notification.h>
 #include <notification/notification_messages.h>
 #include <lib/subghz/devices/devices.h>
 #include <lib/subghz/devices/cc1101_int/cc1101_int_interconnect.h>
-#include <toolbox/level_duration.h>
-#include <string.h>
+#include <storage/storage.h>
+#include <flipper_format/flipper_format.h>
 
 #define TAG "RFSurgeon"
 
-/* ── Config ───────────────────────────────────────────────────────────────── */
-#define MAX_PULSES      2048u   /* max pulse-edge pairs stored */
-#define EDIT_ROWS       6u      /* visible rows in editor */
-#define STEP_FINE       50u     /* µs per single press */
-#define STEP_COARSE     500u    /* µs per held press */
-#define GAP_AUTO_STOP   80000u  /* µs silence → auto-stop capture */
-#define NOISE_FLOOR_US  100u    /* µs — shorter edges discarded (OOK noise floor) */
-#define CAP_WARMUP_MS   80u     /* ms — wait after RX init before capturing */
-#define MIN_REAL_PULSES 10u     /* minimum pulses to consider signal real */
-#define CAP_POLL_MS     120u    /* capture-status poll interval */
-#define MAX_DURATION_US 100000u /* editor clamp ceiling */
+/* ── Capture buffer ─────────────────────────────────────────────────────── */
 
-/* ── Frequencies ──────────────────────────────────────────────────────────── */
-static const struct {
-    const char* label;
-    uint32_t    hz;
-} FREQS[] = {
-    {"315.00 MHz",  315000000UL},
-    {"433.92 MHz",  433920000UL},
-    {"868.35 MHz",  868350000UL},
-    {"915.00 MHz",  915000000UL},
-};
-#define FREQ_COUNT (sizeof(FREQS) / sizeof(FREQS[0]))
+#define CAP_MAX_PULSES  2048u
+#define NOISE_FLOOR_US  100u
+#define SILENCE_US      80000u
+#define MIN_REAL_PULSES 10u
+#define CAP_WARMUP_MS   80u
 
-/* ── Scenes / views ───────────────────────────────────────────────────────── */
+typedef struct {
+    uint32_t         buf[CAP_MAX_PULSES];
+    volatile uint16_t count;
+    volatile bool    active;
+    volatile bool    done;
+} RawBuf;
+
+/* ── Save dir ───────────────────────────────────────────────────────────── */
+
+#define SAVE_DIR   "/ext/subghz/rf_surgeon"
+#define SAVE_EXT   ".sub"
+
+/* ── Scenes / views ─────────────────────────────────────────────────────── */
+
 typedef enum {
     SceneMain    = 0,
     SceneFreqSel,
     SceneCapture,
     SceneEdit,
     SceneTx,
+    SceneRepeat,
+    SceneLoadList,
     SceneCount,
-} SurgScene;
+} SurgeonScene;
 
 typedef enum {
     ViewMain    = 0,
-    ViewFreq,
+    ViewFreqSel,
     ViewCapture,
     ViewEdit,
     ViewTx,
-} SurgView;
+    ViewRepeat,
+    ViewLoadList,
+} SurgeonView;
 
 typedef enum {
-    EvtCaptureTick  = 0,
-    EvtCaptureStop  = 1,
-    EvtTxTick       = 2,
-    EvtEditTx       = 3,
-    EvtBack         = 4,
-    EvtMainItem     = 100, /* +index into main menu */
-    EvtFreqItem     = 200, /* +index into freq list  */
-} SurgEvt;
+    EvtTick          = 0,
+    EvtBack          = 1,
+    EvtCaptureStop   = 2,
+    EvtTxDone        = 3,
+    EvtFreqSel       = 100,
+    EvtMainSel       = 200,
+    EvtRepeatSet     = 300,
+    EvtLoadSel       = 400,
+} SurgeonEvt;
 
-/* ── Main-menu items ──────────────────────────────────────────────────────── */
+/* Main menu items */
 typedef enum {
-    MenuCapture = 0,
-    MenuExit    = 1,
+    MainCapture = 0,
+    MainEdit,
+    MainTx,
+    MainSave,
+    MainLoad,
+    MainSetRepeat,
+    MainCount,
 } MainItem;
 
-/* ── Raw-signal buffer (shared between ISR and main) ─────────────────────── */
-typedef struct {
-    uint32_t          buf[MAX_PULSES];
-    volatile uint16_t count;   /* ISR writes, main reads */
-    volatile bool     active;  /* set true before capture starts */
-    volatile bool     done;    /* ISR sets true on silence/overflow */
-} RawBuf;
-
-/* ── View models ──────────────────────────────────────────────────────────── */
-typedef struct {
-    uint32_t freq_hz;
-    uint16_t count;
-    bool     done;
-} CaptureViewModel;
+/* ── App state ──────────────────────────────────────────────────────────── */
 
 typedef struct {
-    uint16_t total;
-    size_t   cursor;
-    size_t   scroll;
-    uint32_t durations[EDIT_ROWS];
-    bool     high[EDIT_ROWS];   /* true = HIGH pulse (even index) */
-} EditViewModel;
+    Gui*                 gui;
+    ViewDispatcher*      vd;
+    SceneManager*        sm;
+    Submenu*             menu;
+    Submenu*             freq_menu;
+    Submenu*             load_menu;
+    View*                cap_view;
+    View*                edit_view;
+    View*                tx_view;
+    NumberInput*         num_input;
+    NotificationApp*     notif;
+    FuriTimer*           cap_timer;
+    FuriTimer*           tx_timer;
+    const SubGhzDevice*  radio;
+    Storage*             storage;
 
-typedef struct {
-    uint16_t total;
-    uint16_t sent;
-    bool     done;
-    bool     allowed;  /* TX allowed by region? */
-} TxViewModel;
+    uint32_t  freq_hz;
+    RawBuf    raw;
+    bool      rx_running;
+    bool      hw_on;
+    uint8_t   tx_repeat;
+    uint8_t   tx_repeat_done;
+    uint32_t  tx_gap_ms;
 
-/* ── App state ────────────────────────────────────────────────────────────── */
-typedef struct {
-    Gui*                gui;
-    ViewDispatcher*     vd;
-    SceneManager*       sm;
-    Submenu*            main_menu;
-    Submenu*            freq_menu;
-    View*               capture_view;
-    View*               edit_view;
-    View*               tx_view;
-    NotificationApp*    notif;
-    FuriTimer*          cap_timer;
-    FuriTimer*          tx_timer;
-    const SubGhzDevice* radio;
-
-    uint32_t freq_hz;
-    RawBuf   raw;
-
-    size_t          edit_cursor;
-    size_t          edit_scroll;
-
-    volatile size_t tx_idx;
-    volatile bool   tx_done;
-    bool            hw_on;
-    bool            rx_running; /* guard against double-stop */
+    /* saved file list for load scene */
+    FuriString* file_list[32];
+    uint8_t     file_count;
 } SurgeonApp;
 
-/* ── Notification sequences ───────────────────────────────────────────────── */
-static const NotificationMessage _done_lo    = {.type = NotificationMessageTypeSoundOn,  .data.sound = {.frequency = 880.0f,  .volume = 1.0f}};
-static const NotificationMessage _done_w1    = {.type = NotificationMessageTypeDelay,    .data.delay.length = 80};
-static const NotificationMessage _done_hi    = {.type = NotificationMessageTypeSoundOn,  .data.sound = {.frequency = 1760.0f, .volume = 1.0f}};
-static const NotificationMessage _done_w2    = {.type = NotificationMessageTypeDelay,    .data.delay.length = 80};
-static const NotificationMessage _done_off   = {.type = NotificationMessageTypeSoundOff};
+/* ── Frequencies ────────────────────────────────────────────────────────── */
 
-static const NotificationSequence SEQ_DONE = {&_done_lo, &_done_w1, &_done_hi, &_done_w2, &_done_off, NULL};
+static const struct { const char* label; uint32_t hz; } FREQS[] = {
+    {"303.00 MHz", 303000000UL},
+    {"315.00 MHz", 315000000UL},
+    {"418.00 MHz", 418000000UL},
+    {"433.92 MHz", 433920000UL},
+    {"868.35 MHz", 868350000UL},
+    {"915.00 MHz", 915000000UL},
+};
+#define FREQ_COUNT (sizeof(FREQS)/sizeof(FREQS[0]))
 
-/* ── Hardware helpers ─────────────────────────────────────────────────────── */
+/* ── Notifications ──────────────────────────────────────────────────────── */
+
+static const NotificationMessage _s_on  = {.type=NotificationMessageTypeSoundOn, .data.sound={.frequency=880.0f,.volume=0.6f}};
+static const NotificationMessage _s_w   = {.type=NotificationMessageTypeDelay,   .data.delay.length=60};
+static const NotificationMessage _s_off = {.type=NotificationMessageTypeSoundOff};
+static const NotificationSequence SND_DONE = {&_s_on, &_s_w, &_s_off, NULL};
+
+static const NotificationMessage _b_on  = {.type=NotificationMessageTypeSoundOn, .data.sound={.frequency=1400.0f,.volume=0.4f}};
+static const NotificationMessage _b_w   = {.type=NotificationMessageTypeDelay,   .data.delay.length=30};
+static const NotificationMessage _b_off = {.type=NotificationMessageTypeSoundOff};
+static const NotificationSequence SND_BEEP = {&_b_on, &_b_w, &_b_off, NULL};
+
+/* ── ISR: RX capture ────────────────────────────────────────────────────── */
+
+static void capture_isr(bool level, uint32_t dur, void* ctx) {
+    SurgeonApp* app = ctx;
+    RawBuf* rb = &app->raw;
+    if(!rb->active || rb->done) return;
+
+    uint16_t idx = rb->count;
+    if(idx == 0 && !level) return;
+    if(dur < NOISE_FLOOR_US) return;
+
+    if(!level && dur >= SILENCE_US) {
+        if(idx >= MIN_REAL_PULSES) rb->done = true;
+        return;
+    }
+
+    if(idx >= CAP_MAX_PULSES) { rb->done = true; return; }
+    rb->buf[idx] = dur;
+    rb->count = idx + 1;
+}
+
+/* ── ISR: TX ────────────────────────────────────────────────────────────── */
+
+typedef struct {
+    SurgeonApp* app;
+    uint16_t    idx;
+} TxCtx;
+
+static TxCtx g_tx_ctx;
+
+static LevelDuration tx_isr(void* ctx) {
+    TxCtx* tc = ctx;
+    RawBuf* rb = &tc->app->raw;
+    if(tc->idx >= rb->count) return level_duration_reset();
+    uint32_t dur = rb->buf[tc->idx];
+    bool level = (tc->idx % 2 == 0);
+    tc->idx++;
+    return level_duration_make(level, dur);
+}
+
+/* ── Hardware helpers ───────────────────────────────────────────────────── */
+
+static void hw_start_rx(SurgeonApp* app) {
+    subghz_devices_reset(app->radio);
+    subghz_devices_load_preset(app->radio, FuriHalSubGhzPresetOok650Async, NULL);
+    subghz_devices_set_frequency(app->radio, app->freq_hz);
+    furi_delay_ms(CAP_WARMUP_MS);
+    subghz_devices_set_rx(app->radio);
+    app->hw_on = true;
+}
+
+static void hw_start_tx(SurgeonApp* app) {
+    subghz_devices_reset(app->radio);
+    subghz_devices_load_preset(app->radio, FuriHalSubGhzPresetOok650Async, NULL);
+    subghz_devices_set_frequency(app->radio, app->freq_hz);
+    app->hw_on = true;
+}
+
 static void hw_stop(SurgeonApp* app) {
     if(!app->hw_on) return;
     subghz_devices_idle(app->radio);
@@ -169,375 +220,377 @@ static void capture_stop(SurgeonApp* app) {
     hw_stop(app);
 }
 
-static void hw_rx_start(SurgeonApp* app) {
-    subghz_devices_reset(app->radio);
-    subghz_devices_load_preset(app->radio, FuriHalSubGhzPresetOok650Async, NULL);
-    subghz_devices_set_frequency(app->radio, app->freq_hz);
-    subghz_devices_set_rx(app->radio);
-    app->hw_on = true;
+/* ── Save / load ────────────────────────────────────────────────────────── */
+
+static bool save_sub(SurgeonApp* app, const char* path) {
+    FlipperFormat* ff = flipper_format_file_alloc(app->storage);
+    bool ok = false;
+    do {
+        if(!flipper_format_file_open_always(ff, path)) break;
+        if(!flipper_format_write_header_cstr(ff, "Flipper SubGhz RAW File", 1)) break;
+        if(!flipper_format_write_string_cstr(ff, "Protocol", "RAW")) break;
+        char freq_str[24];
+        snprintf(freq_str, sizeof(freq_str), "%lu", (unsigned long)app->freq_hz);
+        if(!flipper_format_write_string_cstr(ff, "Frequency", freq_str)) break;
+        if(!flipper_format_write_string_cstr(ff, "Preset", "FuriHalSubGhzPresetOok650Async")) break;
+
+        int32_t* signed_buf = malloc(app->raw.count * sizeof(int32_t));
+        if(!signed_buf) break;
+        for(uint16_t i = 0; i < app->raw.count; i++)
+            signed_buf[i] = (i % 2 == 0) ? (int32_t)app->raw.buf[i] : -(int32_t)app->raw.buf[i];
+        bool wrote = flipper_format_write_int32(ff, "RAW_Data", signed_buf, app->raw.count);
+        free(signed_buf);
+        if(!wrote) break;
+        ok = true;
+    } while(0);
+    flipper_format_free(ff);
+    return ok;
 }
 
-/* ── Capture ISR callback (runs in IRQ context!) ─────────────────────────── */
-static void capture_isr(bool level, uint32_t dur, void* ctx) {
-    RawBuf* raw = ctx;
+static bool load_sub(SurgeonApp* app, const char* path) {
+    FlipperFormat* ff = flipper_format_file_alloc(app->storage);
+    bool ok = false;
+    do {
+        if(!flipper_format_file_open_existing(ff, path)) break;
+        FuriString* hdr = furi_string_alloc();
+        uint32_t version;
+        if(!flipper_format_read_header(ff, hdr, &version)) { furi_string_free(hdr); break; }
+        furi_string_free(hdr);
 
-    if(!raw->active) return;
-    if(dur < NOISE_FLOOR_US) return;
+        uint32_t count = 0;
+        if(!flipper_format_get_value_count(ff, "RAW_Data", &count)) break;
+        if(count == 0 || count > CAP_MAX_PULSES) break;
 
-    uint16_t idx = raw->count;
-
-    if(dur >= GAP_AUTO_STOP) {
-        /* Long silence: end of signal only if we have enough real pulses */
-        if(idx >= MIN_REAL_PULSES) {
-            raw->done   = true;
-            raw->active = false;
+        int32_t* signed_buf = malloc(count * sizeof(int32_t));
+        if(!signed_buf) break;
+        if(!flipper_format_read_int32(ff, "RAW_Data", signed_buf, count)) {
+            free(signed_buf);
+            break;
         }
-        return;
+
+        app->raw.count = (uint16_t)count;
+        for(uint32_t i = 0; i < count; i++)
+            app->raw.buf[i] = (uint32_t)(signed_buf[i] < 0 ? -signed_buf[i] : signed_buf[i]);
+        free(signed_buf);
+
+        FuriString* freq_str = furi_string_alloc();
+        if(flipper_format_read_string(ff, "Frequency", freq_str)) {
+            long f = strtol(furi_string_get_cstr(freq_str), NULL, 10);
+            if(f > 0) app->freq_hz = (uint32_t)f;
+        }
+        furi_string_free(freq_str);
+        ok = true;
+    } while(0);
+    flipper_format_free(ff);
+    return ok;
+}
+
+static void build_auto_save_path(char* out, size_t out_len, uint16_t n) {
+    snprintf(out, out_len, SAVE_DIR "/capture_%03u" SAVE_EXT, n);
+}
+
+static uint16_t next_save_index(SurgeonApp* app) {
+    for(uint16_t n = 1; n < 1000; n++) {
+        char path[80];
+        build_auto_save_path(path, sizeof(path), n);
+        if(!storage_common_stat(app->storage, path, NULL)) return n;
     }
+    return 999;
+}
 
-    /* Start recording only on first HIGH (carrier burst), not noise low */
-    if(idx == 0 && !level) return;
+static void refresh_file_list(SurgeonApp* app) {
+    for(uint8_t i = 0; i < app->file_count; i++) furi_string_free(app->file_list[i]);
+    app->file_count = 0;
 
-    if(idx >= MAX_PULSES) {
-        raw->done   = true;
-        raw->active = false;
-        return;
+    File* dir = storage_file_alloc(app->storage);
+    if(!storage_dir_open(dir, SAVE_DIR)) { storage_file_free(dir); return; }
+
+    FileInfo info;
+    char name[64];
+    while(app->file_count < 32 && storage_dir_read(dir, &info, name, sizeof(name))) {
+        if(!file_info_is_dir(&info)) {
+            size_t nl = strlen(name);
+            if(nl > 4 && strcmp(name + nl - 4, SAVE_EXT) == 0)
+                app->file_list[app->file_count++] = furi_string_alloc_set_str(name);
+        }
     }
-    raw->buf[idx] = dur;
-    raw->count    = (uint16_t)(idx + 1);
+    storage_dir_close(dir);
+    storage_file_free(dir);
 }
 
-/* ── TX ISR callback ──────────────────────────────────────────────────────── */
-static LevelDuration tx_isr(void* ctx) {
-    SurgeonApp* app = ctx;
-    size_t idx = app->tx_idx;
-    if(idx >= app->raw.count) {
-        app->tx_done = true;
-        return level_duration_reset();
-    }
-    app->tx_idx  = idx + 1;
-    bool     lvl = (idx % 2 == 0); /* even = HIGH carrier */
-    uint32_t dur = app->raw.buf[idx];
-    return level_duration_make(lvl, dur);
-}
+/* ── Capture view ───────────────────────────────────────────────────────── */
 
-/* ── Edit model helper ────────────────────────────────────────────────────── */
-static void refresh_edit_model(SurgeonApp* app) {
-    with_view_model(
-        app->edit_view,
-        EditViewModel* model,
-        {
-            model->total  = app->raw.count;
-            model->cursor = app->edit_cursor;
-            model->scroll = app->edit_scroll;
-            for(size_t i = 0; i < EDIT_ROWS; i++) {
-                size_t abs = app->edit_scroll + i;
-                if(abs < app->raw.count) {
-                    model->durations[i] = app->raw.buf[abs];
-                    model->high[i]      = (abs % 2 == 0);
-                } else {
-                    model->durations[i] = 0;
-                    model->high[i]      = false;
-                }
-            }
-        },
-        true);
-}
+typedef struct { uint16_t count; bool active; bool done; bool stopped; } CapModel;
 
-/* ── Timer callbacks ──────────────────────────────────────────────────────── */
-static void cap_timer_cb(void* ctx) {
-    SurgeonApp* app = ctx;
-    if(app->raw.done || !app->raw.active)
-        view_dispatcher_send_custom_event(app->vd, EvtCaptureStop);
-    else
-        view_dispatcher_send_custom_event(app->vd, EvtCaptureTick);
-}
-
-static void tx_timer_cb(void* ctx) {
-    SurgeonApp* app = ctx;
-    view_dispatcher_send_custom_event(app->vd, EvtTxTick);
-}
-
-/* ═══════════════════════════════════════════════════════════════════════════
- *  View: Capture
- * ═══════════════════════════════════════════════════════════════════════════ */
-static void capture_draw_cb(Canvas* canvas, void* mdl) {
-    CaptureViewModel* m = mdl;
-    char buf[48];
+static void cap_draw_cb(Canvas* canvas, void* mdl) {
+    CapModel* m = mdl;
     canvas_clear(canvas);
-
     canvas_set_font(canvas, FontPrimary);
-    canvas_draw_str_aligned(canvas, 64, 1, AlignCenter, AlignTop, "RF SURGEON");
-
+    canvas_draw_str_aligned(canvas, 64, 2, AlignCenter, AlignTop, "RF SURGEON");
     canvas_set_font(canvas, FontSecondary);
-    float cap_mhz = (float)m->freq_hz / 1000000.0f;
-    snprintf(buf, sizeof(buf), "Capture  %.2f MHz", (double)cap_mhz);
-    canvas_draw_str_aligned(canvas, 64, 13, AlignCenter, AlignTop, buf);
-
-    if(m->done) {
-        canvas_set_font(canvas, FontPrimary);
-        if(m->count >= MIN_REAL_PULSES) {
-            snprintf(buf, sizeof(buf), "Got %u pulses", (unsigned)m->count);
-            canvas_draw_str_aligned(canvas, 64, 30, AlignCenter, AlignTop, buf);
-            canvas_set_font(canvas, FontSecondary);
-            canvas_draw_str_aligned(canvas, 64, 48, AlignCenter, AlignTop, "[OK] Edit  [BACK] Retry");
-        } else {
-            canvas_draw_str_aligned(canvas, 64, 28, AlignCenter, AlignTop, "No signal");
-            canvas_set_font(canvas, FontSecondary);
-            snprintf(buf, sizeof(buf), "(%u pulses, need %u+)", (unsigned)m->count, MIN_REAL_PULSES);
-            canvas_draw_str_aligned(canvas, 64, 42, AlignCenter, AlignTop, buf);
-            canvas_draw_str_aligned(canvas, 64, 54, AlignCenter, AlignTop, "[BACK] Retry");
-        }
+    if(m->stopped) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "Captured: %u pulses", m->count);
+        canvas_draw_str_aligned(canvas, 64, 22, AlignCenter, AlignTop, buf);
+        canvas_draw_str_aligned(canvas, 64, 36, AlignCenter, AlignTop,
+            m->count >= MIN_REAL_PULSES ? "[OK]:confirm  [BACK]:retry" : "Too few pulses! [BACK]");
+    } else if(m->active) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "Listening... %u", m->count);
+        canvas_draw_str_aligned(canvas, 64, 22, AlignCenter, AlignTop, buf);
+        canvas_draw_str_aligned(canvas, 64, 36, AlignCenter, AlignTop, "[OK] stop  [BACK] cancel");
     } else {
-        /* Animated dots */
-        const char* dots = "...";
-        canvas_set_font(canvas, FontPrimary);
-        snprintf(buf, sizeof(buf), "Pulses: %u", (unsigned)m->count);
-        canvas_draw_str_aligned(canvas, 64, 27, AlignCenter, AlignTop, buf);
-        canvas_set_font(canvas, FontSecondary);
-        canvas_draw_str_aligned(canvas, 64, 42, AlignCenter, AlignTop, "Listening");
-        canvas_draw_str_aligned(canvas, 93, 42, AlignCenter, AlignTop, dots);
-        canvas_draw_str_aligned(canvas, 64, 54, AlignCenter, AlignTop, "[OK] Stop  [BACK] Cancel");
+        canvas_draw_str_aligned(canvas, 64, 22, AlignCenter, AlignTop, "Initialising...");
     }
 }
 
-static bool capture_input_cb(InputEvent* ev, void* ctx) {
+static bool cap_input_cb(InputEvent* ev, void* ctx) {
     SurgeonApp* app = ctx;
     if(ev->type != InputTypeShort) return false;
-    if(ev->key == InputKeyOk) {
-        /* Manual stop or "go to edit" */
-        if(app->raw.done) {
-            view_dispatcher_send_custom_event(app->vd, EvtEditTx);
-        } else {
-            app->raw.done   = true;
-            app->raw.active = false;
-        }
-        return true;
-    }
-    if(ev->key == InputKeyBack) {
-        app->raw.done   = true;
-        app->raw.active = false;
-        view_dispatcher_send_custom_event(app->vd, EvtBack);
-        return true;
-    }
+    if(ev->key == InputKeyOk)   { view_dispatcher_send_custom_event(app->vd, EvtCaptureStop); return true; }
+    if(ev->key == InputKeyBack) { view_dispatcher_send_custom_event(app->vd, EvtBack);         return true; }
     return false;
 }
 
-/* ═══════════════════════════════════════════════════════════════════════════
- *  View: Edit
- * ═══════════════════════════════════════════════════════════════════════════ */
+/* ── Edit view ──────────────────────────────────────────────────────────── */
+
+#define EDIT_ROWS 6
+
+typedef struct {
+    uint32_t buf[CAP_MAX_PULSES];
+    uint16_t count;
+    uint16_t top;
+    uint16_t cursor;
+} EditModel;
+
 static void edit_draw_cb(Canvas* canvas, void* mdl) {
-    EditViewModel* m = mdl;
-    char buf[32];
+    EditModel* m = mdl;
     canvas_clear(canvas);
-
-    /* Header */
     canvas_set_font(canvas, FontPrimary);
-    canvas_draw_str_aligned(canvas, 64, 1, AlignCenter, AlignTop, "RF SURGEON");
+    canvas_draw_str_aligned(canvas, 64, 0, AlignCenter, AlignTop, "EDIT PULSES");
     canvas_set_font(canvas, FontSecondary);
-    snprintf(buf, sizeof(buf), "Edit  %u pulses", (unsigned)m->total);
-    canvas_draw_str_aligned(canvas, 64, 12, AlignCenter, AlignTop, buf);
 
-    /* Pulse list */
-    const uint8_t ROW_H = 8;
-    const uint8_t ROW_Y = 22;
+    if(m->count == 0) {
+        canvas_draw_str_aligned(canvas, 64, 28, AlignCenter, AlignTop, "No capture data");
+        return;
+    }
 
-    for(uint8_t i = 0; i < EDIT_ROWS; i++) {
-        size_t abs_idx = m->scroll + i;
-        if(abs_idx >= m->total) break;
-
-        uint8_t y = ROW_Y + i * ROW_H;
-        bool selected = (abs_idx == m->cursor);
-
-        if(selected) {
-            canvas_draw_box(canvas, 0, y - 1, 128, ROW_H + 1);
+    for(uint8_t row = 0; row < EDIT_ROWS; row++) {
+        uint16_t idx = m->top + row;
+        if(idx >= m->count) break;
+        uint8_t y = 11 + row * 9;
+        bool sel = (idx == m->cursor);
+        if(sel) {
+            canvas_draw_box(canvas, 0, y - 1, 128, 9);
             canvas_set_color(canvas, ColorWhite);
         }
-
-        snprintf(
-            buf,
-            sizeof(buf),
-            "#%03u %c %5u us",
-            (unsigned)(abs_idx + 1),
-            m->high[i] ? 'H' : 'L',
-            (unsigned)m->durations[i]);
-        canvas_draw_str(canvas, 2, y + 6, buf);
-
-        if(selected) canvas_set_color(canvas, ColorBlack);
+        char line[40];
+        snprintf(line, sizeof(line), "#%u %s %luus",
+            idx, (idx % 2 == 0) ? "HI" : "LO", (unsigned long)m->buf[idx]);
+        canvas_draw_str(canvas, 2, y + 7, line);
+        if(sel) canvas_set_color(canvas, ColorBlack);
     }
-
-    /* Scrollbar */
-    if(m->total > EDIT_ROWS) {
-        uint8_t bar_h = (uint8_t)((EDIT_ROWS * EDIT_ROWS * ROW_H) / m->total);
-        if(bar_h < 3) bar_h = 3;
-        uint8_t bar_y = ROW_Y + (uint8_t)((m->scroll * (EDIT_ROWS * ROW_H)) / m->total);
-        canvas_draw_box(canvas, 126, bar_y, 2, bar_h);
-    }
-
-    /* Footer */
-    canvas_draw_str_aligned(
-        canvas, 64, 63, AlignCenter, AlignTop, "[<][>]:+-  [OK]:TX  [B]:back");
+    canvas_draw_str_aligned(canvas, 64, 63, AlignCenter, AlignTop,
+        "L/R:±50  hold:±500  LP:del  BACK:done");
 }
 
 static bool edit_input_cb(InputEvent* ev, void* ctx) {
     SurgeonApp* app = ctx;
+    if(ev->key == InputKeyBack && ev->type == InputTypeShort) {
+        view_dispatcher_send_custom_event(app->vd, EvtBack);
+        return true;
+    }
+
+    /* Long-press OK → delete pulse at cursor */
+    if(ev->key == InputKeyOk && ev->type == InputTypeLong) {
+        with_view_model(app->edit_view, EditModel* m, {
+            if(m->count > 2) {
+                uint16_t idx = m->cursor;
+                for(uint16_t i = idx; i < m->count - 1; i++) m->buf[i] = m->buf[i + 1];
+                m->count--;
+                if(m->cursor >= m->count) m->cursor = m->count - 1;
+                app->raw.count = m->count;
+                for(uint16_t i = 0; i < m->count; i++) app->raw.buf[i] = m->buf[i];
+            }
+        }, true);
+        notification_message(app->notif, &SND_BEEP);
+        return true;
+    }
+
     if(ev->type != InputTypeShort && ev->type != InputTypeRepeat) return false;
 
-    bool upd = false;
-
-    switch(ev->key) {
-    case InputKeyUp:
-        if(app->edit_cursor > 0) {
-            app->edit_cursor--;
-            if(app->edit_cursor < app->edit_scroll)
-                app->edit_scroll = app->edit_cursor;
-            upd = true;
-        }
-        break;
-
-    case InputKeyDown:
-        if(app->edit_cursor + 1 < app->raw.count) {
-            app->edit_cursor++;
-            if(app->edit_cursor >= app->edit_scroll + EDIT_ROWS)
-                app->edit_scroll = app->edit_cursor - EDIT_ROWS + 1;
-            upd = true;
-        }
-        break;
-
-    case InputKeyLeft: {
-        uint32_t step = (ev->type == InputTypeRepeat) ? STEP_COARSE : STEP_FINE;
-        uint32_t* v   = &app->raw.buf[app->edit_cursor];
-        *v = (*v > step) ? *v - step : STEP_FINE;
-        upd = true;
-        break;
+    if(ev->key == InputKeyUp) {
+        with_view_model(app->edit_view, EditModel* m, {
+            if(m->cursor > 0) { m->cursor--; if(m->cursor < m->top) m->top = m->cursor; }
+        }, true);
+    } else if(ev->key == InputKeyDown) {
+        with_view_model(app->edit_view, EditModel* m, {
+            if(m->cursor + 1 < m->count) {
+                m->cursor++;
+                if(m->cursor >= m->top + EDIT_ROWS) m->top = m->cursor - EDIT_ROWS + 1;
+            }
+        }, true);
+    } else if(ev->key == InputKeyLeft || ev->key == InputKeyRight) {
+        bool right = (ev->key == InputKeyRight);
+        bool hold  = (ev->type == InputTypeRepeat);
+        int32_t delta = hold ? 500 : 50;
+        if(!right) delta = -delta;
+        with_view_model(app->edit_view, EditModel* m, {
+            int32_t v = (int32_t)m->buf[m->cursor] + delta;
+            if(v < 50) v = 50;
+            if(v > 999999) v = 999999;
+            m->buf[m->cursor] = (uint32_t)v;
+            app->raw.buf[m->cursor] = (uint32_t)v;
+        }, true);
     }
-
-    case InputKeyRight: {
-        uint32_t step = (ev->type == InputTypeRepeat) ? STEP_COARSE : STEP_FINE;
-        uint32_t* v   = &app->raw.buf[app->edit_cursor];
-        *v += step;
-        if(*v > MAX_DURATION_US) *v = MAX_DURATION_US;
-        upd = true;
-        break;
-    }
-
-    case InputKeyOk:
-        view_dispatcher_send_custom_event(app->vd, EvtEditTx);
-        break;
-
-    case InputKeyBack:
-        view_dispatcher_send_custom_event(app->vd, EvtBack);
-        break;
-
-    default:
-        return false;
-    }
-
-    if(upd) refresh_edit_model(app);
     return true;
 }
 
-/* ═══════════════════════════════════════════════════════════════════════════
- *  View: TX
- * ═══════════════════════════════════════════════════════════════════════════ */
+/* ── TX view ────────────────────────────────────────────────────────────── */
+
+typedef struct { uint32_t total_us; uint8_t repeat; uint8_t repeat_total; bool done; } TxModel;
+
 static void tx_draw_cb(Canvas* canvas, void* mdl) {
-    TxViewModel* m = mdl;
-    char buf[40];
+    TxModel* m = mdl;
     canvas_clear(canvas);
-
     canvas_set_font(canvas, FontPrimary);
-    canvas_draw_str_aligned(canvas, 64, 1, AlignCenter, AlignTop, "RF SURGEON");
+    canvas_draw_str_aligned(canvas, 64, 2, AlignCenter, AlignTop, "TRANSMITTING");
     canvas_set_font(canvas, FontSecondary);
-    canvas_draw_str_aligned(canvas, 64, 13, AlignCenter, AlignTop, "Transmitting");
 
-    if(!m->allowed) {
-        canvas_set_font(canvas, FontPrimary);
-        canvas_draw_str_aligned(canvas, 64, 30, AlignCenter, AlignTop, "TX NOT ALLOWED");
-        canvas_set_font(canvas, FontSecondary);
-        canvas_draw_str_aligned(canvas, 64, 44, AlignCenter, AlignTop, "Region lock active");
-        canvas_draw_str_aligned(canvas, 64, 55, AlignCenter, AlignTop, "[BACK]");
-        return;
-    }
+    char buf[40];
+    snprintf(buf, sizeof(buf), "Pass %u / %u", m->repeat, m->repeat_total);
+    canvas_draw_str_aligned(canvas, 64, 16, AlignCenter, AlignTop, buf);
 
     if(m->done) {
-        canvas_set_font(canvas, FontPrimary);
-        canvas_draw_str_aligned(canvas, 64, 30, AlignCenter, AlignTop, "TX COMPLETE");
-        canvas_set_font(canvas, FontSecondary);
-        snprintf(buf, sizeof(buf), "%u pulses sent", (unsigned)m->total);
-        canvas_draw_str_aligned(canvas, 64, 44, AlignCenter, AlignTop, buf);
-        canvas_draw_str_aligned(canvas, 64, 55, AlignCenter, AlignTop, "[OK] Again  [BACK] Edit");
+        canvas_draw_str_aligned(canvas, 64, 36, AlignCenter, AlignTop, "Done!");
+        canvas_draw_str_aligned(canvas, 64, 48, AlignCenter, AlignTop, "[OK/BACK] return");
     } else {
-        /* Progress bar */
-        float pct = m->total ? ((float)m->sent / (float)m->total) : 0.0f;
-        const uint8_t BX = 8, BY = 32, BW = 112, BH = 12;
-        canvas_draw_frame(canvas, BX, BY, BW, BH);
-        int fill = (int)(pct * (BW - 2));
-        if(fill > 0) canvas_draw_box(canvas, BX + 1, BY + 1, (uint8_t)fill, BH - 2);
-
-        snprintf(buf, sizeof(buf), "%u / %u", (unsigned)m->sent, (unsigned)m->total);
-        canvas_draw_str_aligned(canvas, 64, 48, AlignCenter, AlignTop, buf);
-        canvas_draw_str_aligned(canvas, 64, 58, AlignCenter, AlignTop, "[BACK] Abort");
+        canvas_draw_str_aligned(canvas, 64, 36, AlignCenter, AlignTop, "Sending...");
     }
 }
 
 static bool tx_input_cb(InputEvent* ev, void* ctx) {
     SurgeonApp* app = ctx;
     if(ev->type != InputTypeShort) return false;
-    if(ev->key == InputKeyBack) {
+    if(ev->key == InputKeyOk || ev->key == InputKeyBack) {
         view_dispatcher_send_custom_event(app->vd, EvtBack);
-        return true;
-    }
-    if(ev->key == InputKeyOk) {
-        /* Retransmit */
-        view_dispatcher_send_custom_event(app->vd, EvtEditTx);
         return true;
     }
     return false;
 }
 
-/* ═══════════════════════════════════════════════════════════════════════════
- *  Scenes
- * ═══════════════════════════════════════════════════════════════════════════ */
+/* ── TX timer callback ──────────────────────────────────────────────────── */
 
-/* ── Main menu ────────────────────────────────────────────────────────────── */
-static void main_item_cb(void* ctx, uint32_t idx) {
+static uint32_t calc_total_us(SurgeonApp* app) {
+    uint32_t total = 0;
+    for(uint16_t i = 0; i < app->raw.count; i++) total += app->raw.buf[i];
+    return total;
+}
+
+static void tx_timer_cb(void* ctx);
+
+static void start_tx_pass(SurgeonApp* app) {
+    g_tx_ctx.app = app;
+    g_tx_ctx.idx = 0;
+    app->tx_repeat_done++;
+
+    with_view_model(app->tx_view, TxModel* m, {
+        m->repeat = app->tx_repeat_done;
+    }, true);
+
+    hw_start_tx(app);
+    subghz_devices_start_async_tx(app->radio, tx_isr, &g_tx_ctx);
+
+    uint32_t timeout_ms = (calc_total_us(app) / 1000) + 500;
+    furi_timer_start(app->tx_timer, timeout_ms);
+}
+
+static void tx_timer_cb(void* ctx) {
     SurgeonApp* app = ctx;
-    view_dispatcher_send_custom_event(app->vd, EvtMainItem + idx);
+    if(subghz_devices_is_async_complete_tx(app->radio))
+        subghz_devices_stop_async_tx(app->radio);
+    hw_stop(app);
+
+    if(app->tx_repeat_done < app->tx_repeat) {
+        furi_delay_ms(app->tx_gap_ms);
+        start_tx_pass(app);
+    } else {
+        with_view_model(app->tx_view, TxModel* m, { m->done = true; }, true);
+        notification_message(app->notif, &SND_DONE);
+    }
+}
+
+/* ── Cap polling timer ──────────────────────────────────────────────────── */
+
+static void cap_poll_cb(void* ctx) {
+    SurgeonApp* app = ctx;
+    if(app->raw.done) {
+        view_dispatcher_send_custom_event(app->vd, EvtCaptureStop);
+    } else {
+        with_view_model(app->cap_view, CapModel* m, {
+            m->count  = app->raw.count;
+            m->active = app->raw.active;
+        }, true);
+    }
+}
+
+/* ── Scene: Main ────────────────────────────────────────────────────────── */
+
+static void main_item_cb(void* ctx, uint32_t idx) {
+    view_dispatcher_send_custom_event(((SurgeonApp*)ctx)->vd, EvtMainSel + idx);
 }
 
 static void scene_main_on_enter(void* ctx) {
     SurgeonApp* app = ctx;
-    submenu_reset(app->main_menu);
-    submenu_set_header(app->main_menu, "RF Surgeon");
-    submenu_add_item(app->main_menu, "Capture Signal",   MenuCapture, main_item_cb, app);
-    submenu_add_item(app->main_menu, "Exit",             MenuExit,    main_item_cb, app);
+    submenu_reset(app->menu);
+    submenu_set_header(app->menu, "RF Surgeon");
+    submenu_add_item(app->menu, "Capture",    MainCapture,    main_item_cb, app);
+    submenu_add_item(app->menu, "Edit",       MainEdit,       main_item_cb, app);
+    submenu_add_item(app->menu, "Transmit",   MainTx,         main_item_cb, app);
+    submenu_add_item(app->menu, "Save .sub",  MainSave,       main_item_cb, app);
+    submenu_add_item(app->menu, "Load .sub",  MainLoad,       main_item_cb, app);
+    char lbl[32];
+    snprintf(lbl, sizeof(lbl), "Repeat: %u  Gap: %lums", app->tx_repeat, (unsigned long)app->tx_gap_ms);
+    submenu_add_item(app->menu, lbl, MainSetRepeat, main_item_cb, app);
     view_dispatcher_switch_to_view(app->vd, ViewMain);
 }
 
 static bool scene_main_on_event(void* ctx, SceneManagerEvent ev) {
     SurgeonApp* app = ctx;
     if(ev.type != SceneManagerEventTypeCustom) return false;
-    uint32_t item = ev.event - EvtMainItem;
-    if(item == MenuCapture) {
-        scene_manager_next_scene(app->sm, SceneFreqSel);
+    uint32_t item = ev.event - EvtMainSel;
+    if(item >= (uint32_t)MainCount) return false;
+    switch((MainItem)item) {
+    case MainCapture:   scene_manager_next_scene(app->sm, SceneFreqSel);  return true;
+    case MainEdit:      scene_manager_next_scene(app->sm, SceneEdit);     return true;
+    case MainTx:        scene_manager_next_scene(app->sm, SceneTx);       return true;
+    case MainSave: {
+        storage_common_mkdir(app->storage, SAVE_DIR);
+        uint16_t n = next_save_index(app);
+        char path[80];
+        build_auto_save_path(path, sizeof(path), n);
+        bool ok = save_sub(app, path);
+        notification_message(app->notif, ok ? &SND_DONE : &SND_BEEP);
         return true;
     }
-    if(item == MenuExit) {
-        view_dispatcher_stop(app->vd);
+    case MainLoad:
+        refresh_file_list(app);
+        scene_manager_next_scene(app->sm, SceneLoadList);
         return true;
+    case MainSetRepeat: scene_manager_next_scene(app->sm, SceneRepeat);   return true;
+    default: break;
     }
     return false;
 }
 
 static void scene_main_on_exit(void* ctx) {
-    SurgeonApp* app = ctx;
-    submenu_reset(app->main_menu);
+    submenu_reset(((SurgeonApp*)ctx)->menu);
 }
 
-/* ── Frequency select ─────────────────────────────────────────────────────── */
+/* ── Scene: FreqSel ─────────────────────────────────────────────────────── */
+
 static void freq_item_cb(void* ctx, uint32_t idx) {
-    SurgeonApp* app = ctx;
-    view_dispatcher_send_custom_event(app->vd, EvtFreqItem + idx);
+    view_dispatcher_send_custom_event(((SurgeonApp*)ctx)->vd, EvtFreqSel + idx);
 }
 
 static void scene_freq_on_enter(void* ctx) {
@@ -546,48 +599,40 @@ static void scene_freq_on_enter(void* ctx) {
     submenu_set_header(app->freq_menu, "Select Frequency");
     for(size_t i = 0; i < FREQ_COUNT; i++)
         submenu_add_item(app->freq_menu, FREQS[i].label, (uint32_t)i, freq_item_cb, app);
-    view_dispatcher_switch_to_view(app->vd, ViewFreq);
+    view_dispatcher_switch_to_view(app->vd, ViewFreqSel);
 }
 
 static bool scene_freq_on_event(void* ctx, SceneManagerEvent ev) {
     SurgeonApp* app = ctx;
     if(ev.type != SceneManagerEventTypeCustom) return false;
-    if(ev.event >= EvtFreqItem && ev.event < EvtFreqItem + FREQ_COUNT) {
-        app->freq_hz = FREQS[ev.event - EvtFreqItem].hz;
-        scene_manager_next_scene(app->sm, SceneCapture);
-        return true;
-    }
-    return false;
+    if(ev.event < EvtFreqSel || ev.event >= EvtFreqSel + FREQ_COUNT) return false;
+    app->freq_hz = FREQS[ev.event - EvtFreqSel].hz;
+    scene_manager_next_scene(app->sm, SceneCapture);
+    return true;
 }
 
 static void scene_freq_on_exit(void* ctx) {
-    SurgeonApp* app = ctx;
-    submenu_reset(app->freq_menu);
+    submenu_reset(((SurgeonApp*)ctx)->freq_menu);
 }
 
-/* ── Capture ──────────────────────────────────────────────────────────────── */
+/* ── Scene: Capture ─────────────────────────────────────────────────────── */
+
 static void scene_capture_on_enter(void* ctx) {
     SurgeonApp* app = ctx;
+    app->raw.count  = 0;
+    app->raw.active = false;
+    app->raw.done   = false;
 
-    memset((void*)&app->raw, 0, sizeof(app->raw));
+    with_view_model(app->cap_view, CapModel* m, {
+        m->count=0; m->active=false; m->done=false; m->stopped=false;
+    }, false);
+
+    hw_start_rx(app);
     app->raw.active = true;
-
-    with_view_model(
-        app->capture_view,
-        CaptureViewModel* model,
-        {
-            model->freq_hz = app->freq_hz;
-            model->count   = 0;
-            model->done    = false;
-        },
-        false);
-
-    hw_rx_start(app);
-    furi_delay_ms(CAP_WARMUP_MS); /* let CC1101 settle before ISR fires */
+    subghz_devices_start_async_rx(app->radio, capture_isr, app);
     app->rx_running = true;
-    subghz_devices_start_async_rx(app->radio, capture_isr, &app->raw);
 
-    furi_timer_start(app->cap_timer, CAP_POLL_MS);
+    furi_timer_start(app->cap_timer, 100);
     view_dispatcher_switch_to_view(app->vd, ViewCapture);
 }
 
@@ -595,161 +640,86 @@ static bool scene_capture_on_event(void* ctx, SceneManagerEvent ev) {
     SurgeonApp* app = ctx;
     if(ev.type != SceneManagerEventTypeCustom) return false;
 
-    if(ev.event == EvtCaptureTick) {
-        with_view_model(
-            app->capture_view,
-            CaptureViewModel* model,
-            {
-                model->count = app->raw.count;
-                model->done  = app->raw.done;
-            },
-            true);
-        return true;
-    }
-
     if(ev.event == EvtCaptureStop) {
         furi_timer_stop(app->cap_timer);
         capture_stop(app);
-
-        with_view_model(
-            app->capture_view,
-            CaptureViewModel* model,
-            {
-                model->count = app->raw.count;
-                model->done  = true;
-            },
-            true);
-        return true;
-    }
-
-    if(ev.event == EvtEditTx && app->raw.done && app->raw.count >= MIN_REAL_PULSES) {
-        scene_manager_next_scene(app->sm, SceneEdit);
+        bool ok = (app->raw.count >= MIN_REAL_PULSES);
+        with_view_model(app->cap_view, CapModel* m, {
+            m->count=app->raw.count; m->active=false; m->done=true; m->stopped=true;
+        }, true);
+        if(ok) notification_message(app->notif, &SND_DONE);
         return true;
     }
 
     if(ev.event == EvtBack) {
+        furi_timer_stop(app->cap_timer);
+        capture_stop(app);
         scene_manager_previous_scene(app->sm);
         return true;
     }
-
     return false;
 }
 
 static void scene_capture_on_exit(void* ctx) {
     SurgeonApp* app = ctx;
     furi_timer_stop(app->cap_timer);
-    app->raw.active = false;
-    capture_stop(app); /* safe: checks rx_running before stopping */
+    capture_stop(app);
 }
 
-/* ── Edit ─────────────────────────────────────────────────────────────────── */
+/* ── Scene: Edit ────────────────────────────────────────────────────────── */
+
 static void scene_edit_on_enter(void* ctx) {
     SurgeonApp* app = ctx;
-    app->edit_cursor = 0;
-    app->edit_scroll = 0;
-    refresh_edit_model(app);
+    with_view_model(app->edit_view, EditModel* m, {
+        m->count  = app->raw.count;
+        m->top    = 0;
+        m->cursor = 0;
+        for(uint16_t i = 0; i < app->raw.count; i++) m->buf[i] = app->raw.buf[i];
+    }, true);
     view_dispatcher_switch_to_view(app->vd, ViewEdit);
 }
 
 static bool scene_edit_on_event(void* ctx, SceneManagerEvent ev) {
     SurgeonApp* app = ctx;
     if(ev.type != SceneManagerEventTypeCustom) return false;
-
-    if(ev.event == EvtEditTx) {
-        scene_manager_next_scene(app->sm, SceneTx);
-        return true;
-    }
     if(ev.event == EvtBack) {
+        with_view_model(app->edit_view, EditModel* m, {
+            app->raw.count = m->count;
+            for(uint16_t i = 0; i < m->count; i++) app->raw.buf[i] = m->buf[i];
+        }, false);
         scene_manager_previous_scene(app->sm);
         return true;
     }
     return false;
 }
 
-static void scene_edit_on_exit(void* ctx) {
-    UNUSED(ctx);
-}
+static void scene_edit_on_exit(void* ctx) { UNUSED(ctx); }
 
-/* ── TX ───────────────────────────────────────────────────────────────────── */
-static void tx_hw_start(SurgeonApp* app) {
-    subghz_devices_reset(app->radio);
-    subghz_devices_load_preset(app->radio, FuriHalSubGhzPresetOok650Async, NULL);
-    subghz_devices_set_frequency(app->radio, app->freq_hz);
-    app->hw_on = true;
-}
+/* ── Scene: Tx ──────────────────────────────────────────────────────────── */
 
 static void scene_tx_on_enter(void* ctx) {
     SurgeonApp* app = ctx;
-    app->tx_idx  = 0;
-    app->tx_done = false;
+    if(app->raw.count == 0) { scene_manager_previous_scene(app->sm); return; }
 
-    tx_hw_start(app);
+    with_view_model(app->tx_view, TxModel* m, {
+        m->total_us     = calc_total_us(app);
+        m->repeat       = 0;
+        m->repeat_total = app->tx_repeat;
+        m->done         = false;
+    }, false);
 
-    bool allowed = subghz_devices_start_async_tx(app->radio, tx_isr, app);
-    if(allowed) subghz_devices_set_tx(app->radio);
-
-    /* Calculate total signal duration for timer */
-    uint32_t total_us = 0;
-    for(size_t i = 0; i < app->raw.count; i++)
-        total_us += app->raw.buf[i];
-    uint32_t wait_ms = (total_us / 1000) + 400;
-
-    with_view_model(
-        app->tx_view,
-        TxViewModel* model,
-        {
-            model->total   = app->raw.count;
-            model->sent    = 0;
-            model->done    = false;
-            model->allowed = allowed;
-        },
-        false);
-
-    if(allowed)
-        furi_timer_start(app->tx_timer, wait_ms);
-
+    app->tx_repeat_done = 0;
+    start_tx_pass(app);
     view_dispatcher_switch_to_view(app->vd, ViewTx);
 }
 
 static bool scene_tx_on_event(void* ctx, SceneManagerEvent ev) {
     SurgeonApp* app = ctx;
     if(ev.type != SceneManagerEventTypeCustom) return false;
-
-    if(ev.event == EvtTxTick) {
-        bool complete = subghz_devices_is_async_complete_tx(app->radio);
-        if(complete || app->tx_done) {
-            subghz_devices_stop_async_tx(app->radio);
-            hw_stop(app);
-            notification_message(app->notif, &SEQ_DONE);
-            with_view_model(
-                app->tx_view,
-                TxViewModel* model,
-                {
-                    model->sent = app->raw.count;
-                    model->done = true;
-                },
-                true);
-        } else {
-            /* Show progress */
-            with_view_model(
-                app->tx_view,
-                TxViewModel* model,
-                { model->sent = (uint16_t)app->tx_idx; },
-                true);
-        }
-        return true;
-    }
-
-    if(ev.event == EvtEditTx) {
-        /* Retransmit — re-enter this scene */
-        subghz_devices_stop_async_tx(app->radio);
-        hw_stop(app);
-        scene_manager_next_scene(app->sm, SceneTx);
-        return true;
-    }
-
     if(ev.event == EvtBack) {
-        subghz_devices_stop_async_tx(app->radio);
+        furi_timer_stop(app->tx_timer);
+        if(subghz_devices_is_async_complete_tx(app->radio))
+            subghz_devices_stop_async_tx(app->radio);
         hw_stop(app);
         scene_manager_previous_scene(app->sm);
         return true;
@@ -760,31 +730,107 @@ static bool scene_tx_on_event(void* ctx, SceneManagerEvent ev) {
 static void scene_tx_on_exit(void* ctx) {
     SurgeonApp* app = ctx;
     furi_timer_stop(app->tx_timer);
-    subghz_devices_stop_async_tx(app->radio);
-    hw_stop(app);
+    if(app->hw_on) {
+        if(subghz_devices_is_async_complete_tx(app->radio))
+            subghz_devices_stop_async_tx(app->radio);
+        hw_stop(app);
+    }
 }
 
-/* ── Scene handler tables ─────────────────────────────────────────────────── */
+/* ── Scene: Repeat ──────────────────────────────────────────────────────── */
+
+static void repeat_cb(void* ctx, int32_t value) {
+    SurgeonApp* app = ctx;
+    app->tx_repeat = (uint8_t)value;
+    view_dispatcher_send_custom_event(app->vd, EvtRepeatSet);
+}
+
+static void scene_repeat_on_enter(void* ctx) {
+    SurgeonApp* app = ctx;
+    number_input_set_header_text(app->num_input, "Repeat count (1-10)");
+    number_input_set_result_callback(app->num_input, repeat_cb, app, app->tx_repeat, 1, 10);
+    view_dispatcher_switch_to_view(app->vd, ViewRepeat);
+}
+
+static bool scene_repeat_on_event(void* ctx, SceneManagerEvent ev) {
+    SurgeonApp* app = ctx;
+    if(ev.type == SceneManagerEventTypeCustom && ev.event == EvtRepeatSet) {
+        scene_manager_previous_scene(app->sm);
+        return true;
+    }
+    return false;
+}
+
+static void scene_repeat_on_exit(void* ctx) { UNUSED(ctx); }
+
+/* ── Scene: LoadList ────────────────────────────────────────────────────── */
+
+static void load_item_cb(void* ctx, uint32_t idx) {
+    view_dispatcher_send_custom_event(((SurgeonApp*)ctx)->vd, EvtLoadSel + idx);
+}
+
+static void scene_load_on_enter(void* ctx) {
+    SurgeonApp* app = ctx;
+    submenu_reset(app->load_menu);
+    submenu_set_header(app->load_menu, "Load Capture");
+    if(app->file_count == 0) {
+        submenu_add_item(app->load_menu, "(no files)", 0, NULL, app);
+    } else {
+        for(uint8_t i = 0; i < app->file_count; i++)
+            submenu_add_item(app->load_menu,
+                furi_string_get_cstr(app->file_list[i]), i, load_item_cb, app);
+    }
+    view_dispatcher_switch_to_view(app->vd, ViewLoadList);
+}
+
+static bool scene_load_on_event(void* ctx, SceneManagerEvent ev) {
+    SurgeonApp* app = ctx;
+    if(ev.type != SceneManagerEventTypeCustom) return false;
+    if(ev.event >= EvtLoadSel && ev.event < (uint32_t)(EvtLoadSel + app->file_count)) {
+        uint32_t idx = ev.event - EvtLoadSel;
+        char path[128];
+        snprintf(path, sizeof(path), SAVE_DIR "/%s",
+            furi_string_get_cstr(app->file_list[idx]));
+        bool ok = load_sub(app, path);
+        notification_message(app->notif, ok ? &SND_DONE : &SND_BEEP);
+        scene_manager_previous_scene(app->sm);
+        return true;
+    }
+    return false;
+}
+
+static void scene_load_on_exit(void* ctx) {
+    submenu_reset(((SurgeonApp*)ctx)->load_menu);
+}
+
+/* ── Scene tables ───────────────────────────────────────────────────────── */
+
 static const AppSceneOnEnterCallback ON_ENTER[SceneCount] = {
-    [SceneMain]    = scene_main_on_enter,
-    [SceneFreqSel] = scene_freq_on_enter,
-    [SceneCapture] = scene_capture_on_enter,
-    [SceneEdit]    = scene_edit_on_enter,
-    [SceneTx]      = scene_tx_on_enter,
+    [SceneMain]     = scene_main_on_enter,
+    [SceneFreqSel]  = scene_freq_on_enter,
+    [SceneCapture]  = scene_capture_on_enter,
+    [SceneEdit]     = scene_edit_on_enter,
+    [SceneTx]       = scene_tx_on_enter,
+    [SceneRepeat]   = scene_repeat_on_enter,
+    [SceneLoadList] = scene_load_on_enter,
 };
 static const AppSceneOnEventCallback ON_EVENT[SceneCount] = {
-    [SceneMain]    = scene_main_on_event,
-    [SceneFreqSel] = scene_freq_on_event,
-    [SceneCapture] = scene_capture_on_event,
-    [SceneEdit]    = scene_edit_on_event,
-    [SceneTx]      = scene_tx_on_event,
+    [SceneMain]     = scene_main_on_event,
+    [SceneFreqSel]  = scene_freq_on_event,
+    [SceneCapture]  = scene_capture_on_event,
+    [SceneEdit]     = scene_edit_on_event,
+    [SceneTx]       = scene_tx_on_event,
+    [SceneRepeat]   = scene_repeat_on_event,
+    [SceneLoadList] = scene_load_on_event,
 };
 static const AppSceneOnExitCallback ON_EXIT[SceneCount] = {
-    [SceneMain]    = scene_main_on_exit,
-    [SceneFreqSel] = scene_freq_on_exit,
-    [SceneCapture] = scene_capture_on_exit,
-    [SceneEdit]    = scene_edit_on_exit,
-    [SceneTx]      = scene_tx_on_exit,
+    [SceneMain]     = scene_main_on_exit,
+    [SceneFreqSel]  = scene_freq_on_exit,
+    [SceneCapture]  = scene_capture_on_exit,
+    [SceneEdit]     = scene_edit_on_exit,
+    [SceneTx]       = scene_tx_on_exit,
+    [SceneRepeat]   = scene_repeat_on_exit,
+    [SceneLoadList] = scene_load_on_exit,
 };
 static const SceneManagerHandlers SM_HANDLERS = {
     .on_enter_handlers = ON_ENTER,
@@ -793,24 +839,29 @@ static const SceneManagerHandlers SM_HANDLERS = {
     .scene_num         = SceneCount,
 };
 
-/* ── ViewDispatcher callbacks ─────────────────────────────────────────────── */
+/* ── ViewDispatcher callbacks ───────────────────────────────────────────── */
+
 static bool vd_nav_cb(void* ctx) {
-    SurgeonApp* app = ctx;
-    return scene_manager_handle_back_event(app->sm);
+    return scene_manager_handle_back_event(((SurgeonApp*)ctx)->sm);
 }
-static bool vd_custom_cb(void* ctx, uint32_t event) {
-    SurgeonApp* app = ctx;
-    return scene_manager_handle_custom_event(app->sm, event);
+static bool vd_custom_cb(void* ctx, uint32_t ev) {
+    return scene_manager_handle_custom_event(((SurgeonApp*)ctx)->sm, ev);
 }
 
-/* ── App lifecycle ────────────────────────────────────────────────────────── */
+/* ── App lifecycle ──────────────────────────────────────────────────────── */
+
 static SurgeonApp* surgeon_alloc(void) {
     SurgeonApp* app = malloc(sizeof(SurgeonApp));
     furi_check(app);
     memset(app, 0, sizeof(*app));
 
-    app->notif = furi_record_open(RECORD_NOTIFICATION);
-    app->gui   = furi_record_open(RECORD_GUI);
+    app->tx_repeat = 1;
+    app->tx_gap_ms = 200;
+    app->freq_hz   = 433920000UL;
+
+    app->notif   = furi_record_open(RECORD_NOTIFICATION);
+    app->gui     = furi_record_open(RECORD_GUI);
+    app->storage = furi_record_open(RECORD_STORAGE);
 
     subghz_devices_init();
     app->radio = subghz_devices_get_by_name(SUBGHZ_DEVICE_CC1101_INT_NAME);
@@ -823,39 +874,40 @@ static SurgeonApp* surgeon_alloc(void) {
 
     app->sm = scene_manager_alloc(&SM_HANDLERS, app);
 
-    /* Submenus */
-    app->main_menu = submenu_alloc();
-    view_dispatcher_add_view(app->vd, ViewMain, submenu_get_view(app->main_menu));
+    app->menu = submenu_alloc();
+    view_dispatcher_add_view(app->vd, ViewMain, submenu_get_view(app->menu));
 
     app->freq_menu = submenu_alloc();
-    view_dispatcher_add_view(app->vd, ViewFreq, submenu_get_view(app->freq_menu));
+    view_dispatcher_add_view(app->vd, ViewFreqSel, submenu_get_view(app->freq_menu));
 
-    /* Capture view */
-    app->capture_view = view_alloc();
-    view_set_draw_callback(app->capture_view, capture_draw_cb);
-    view_set_input_callback(app->capture_view, capture_input_cb);
-    view_set_context(app->capture_view, app);
-    view_allocate_model(app->capture_view, ViewModelTypeLockFree, sizeof(CaptureViewModel));
-    view_dispatcher_add_view(app->vd, ViewCapture, app->capture_view);
+    app->load_menu = submenu_alloc();
+    view_dispatcher_add_view(app->vd, ViewLoadList, submenu_get_view(app->load_menu));
 
-    /* Edit view */
+    app->cap_view = view_alloc();
+    view_set_draw_callback(app->cap_view, cap_draw_cb);
+    view_set_input_callback(app->cap_view, cap_input_cb);
+    view_set_context(app->cap_view, app);
+    view_allocate_model(app->cap_view, ViewModelTypeLockFree, sizeof(CapModel));
+    view_dispatcher_add_view(app->vd, ViewCapture, app->cap_view);
+
     app->edit_view = view_alloc();
     view_set_draw_callback(app->edit_view, edit_draw_cb);
     view_set_input_callback(app->edit_view, edit_input_cb);
     view_set_context(app->edit_view, app);
-    view_allocate_model(app->edit_view, ViewModelTypeLockFree, sizeof(EditViewModel));
+    view_allocate_model(app->edit_view, ViewModelTypeLockFree, sizeof(EditModel));
     view_dispatcher_add_view(app->vd, ViewEdit, app->edit_view);
 
-    /* TX view */
     app->tx_view = view_alloc();
     view_set_draw_callback(app->tx_view, tx_draw_cb);
     view_set_input_callback(app->tx_view, tx_input_cb);
     view_set_context(app->tx_view, app);
-    view_allocate_model(app->tx_view, ViewModelTypeLockFree, sizeof(TxViewModel));
+    view_allocate_model(app->tx_view, ViewModelTypeLockFree, sizeof(TxModel));
     view_dispatcher_add_view(app->vd, ViewTx, app->tx_view);
 
-    /* Timers */
-    app->cap_timer = furi_timer_alloc(cap_timer_cb, FuriTimerTypePeriodic, app);
+    app->num_input = number_input_alloc();
+    view_dispatcher_add_view(app->vd, ViewRepeat, number_input_get_view(app->num_input));
+
+    app->cap_timer = furi_timer_alloc(cap_poll_cb,  FuriTimerTypePeriodic, app);
     app->tx_timer  = furi_timer_alloc(tx_timer_cb,  FuriTimerTypeOnce,     app);
 
     view_dispatcher_attach_to_gui(app->vd, app->gui, ViewDispatcherTypeFullscreen);
@@ -869,16 +921,21 @@ static void surgeon_free(SurgeonApp* app) {
     furi_timer_free(app->tx_timer);
 
     view_dispatcher_remove_view(app->vd, ViewMain);
-    view_dispatcher_remove_view(app->vd, ViewFreq);
+    view_dispatcher_remove_view(app->vd, ViewFreqSel);
     view_dispatcher_remove_view(app->vd, ViewCapture);
     view_dispatcher_remove_view(app->vd, ViewEdit);
     view_dispatcher_remove_view(app->vd, ViewTx);
-
-    submenu_free(app->main_menu);
+    view_dispatcher_remove_view(app->vd, ViewRepeat);
+    view_dispatcher_remove_view(app->vd, ViewLoadList);
+    submenu_free(app->menu);
     submenu_free(app->freq_menu);
-    view_free(app->capture_view);
+    submenu_free(app->load_menu);
+    view_free(app->cap_view);
     view_free(app->edit_view);
     view_free(app->tx_view);
+    number_input_free(app->num_input);
+
+    for(uint8_t i = 0; i < app->file_count; i++) furi_string_free(app->file_list[i]);
 
     scene_manager_free(app->sm);
     view_dispatcher_free(app->vd);
@@ -886,12 +943,14 @@ static void surgeon_free(SurgeonApp* app) {
     subghz_devices_end(app->radio);
     subghz_devices_deinit();
 
+    furi_record_close(RECORD_STORAGE);
     furi_record_close(RECORD_GUI);
     furi_record_close(RECORD_NOTIFICATION);
     free(app);
 }
 
-/* ── Entry point ──────────────────────────────────────────────────────────── */
+/* ── Entry point ─────────────────────────────────────────────────────────── */
+
 int32_t rf_surgeon_app(void* p) {
     UNUSED(p);
     SurgeonApp* app = surgeon_alloc();

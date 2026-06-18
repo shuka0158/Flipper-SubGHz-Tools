@@ -1,0 +1,43 @@
+name: Build FAPs
+
+on:
+  push:
+    branches: [master]
+  release:
+    types: [created]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ufbt
+        run: pip3 install ufbt
+
+      - name: Build RF Tracker
+        run: cd rf_tracker && ufbt build
+
+      - name: Build RF Surgeon
+        run: cd rf_surgeon && ufbt build
+
+      - name: Collect FAPs
+        run: |
+          mkdir -p dist
+          find ~/.ufbt/build -name "*.fap" ! -name "*_d.fap" -exec cp {} dist/ \;
+          echo "Built FAPs:"
+          ls -lh dist/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fap-files
+          path: dist/
+          retention-days: 30
+
+      - name: Attach FAPs to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.fap

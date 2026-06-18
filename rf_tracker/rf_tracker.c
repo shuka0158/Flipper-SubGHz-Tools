@@ -1,12 +1,12 @@
 /**
  * rf_tracker.c — RF Signal Proximity Finder for Flipper Zero
  *
- * Locks onto a SubGHz frequency and uses continuous RSSI polling as a
- * hot/cold proximity indicator.  The bar fills and beep rate increase as
- * the antenna approaches the target transmitter.
+ * Lock onto any SubGHz frequency and use live RSSI as a hot/cold proximity
+ * indicator.  Press OK on the tracking screen to toggle between bar view and
+ * a 64-sample rolling RSSI graph.
  *
  * Build:  ufbt build  (inside rf_tracker/)
- * Install: ufbt launch   or copy .fap to SD:/apps/Sub-GHz/
+ * Install: ufbt launch  or copy .fap to SD:/apps/Sub-GHz/
  */
 
 #include <furi.h>
@@ -16,15 +16,17 @@
 #include <gui/view_dispatcher.h>
 #include <gui/scene_manager.h>
 #include <gui/modules/submenu.h>
+#include <gui/modules/number_input.h>
 #include <notification/notification.h>
 #include <notification/notification_messages.h>
 #include <lib/subghz/devices/devices.h>
 #include <lib/subghz/devices/cc1101_int/cc1101_int_interconnect.h>
 
 #define TAG        "RFTracker"
-#define POLL_MS    150u    /* RSSI poll interval */
+#define POLL_MS    150u
 #define RSSI_FLOOR (-110.0f)
 #define RSSI_CEIL  (-30.0f)
+#define HIST_LEN   64u   /* rolling graph samples */
 
 /* ── Frequency table ──────────────────────────────────────────────────────── */
 
@@ -32,22 +34,28 @@ static const struct {
     const char* label;
     uint32_t    hz;
 } FREQS[] = {
+    {"303.00 MHz",  303000000UL},
     {"315.00 MHz",  315000000UL},
+    {"418.00 MHz",  418000000UL},
     {"433.92 MHz",  433920000UL},
     {"868.35 MHz",  868350000UL},
     {"915.00 MHz",  915000000UL},
+    {"Custom...",             0UL},
 };
-#define FREQ_COUNT (sizeof(FREQS) / sizeof(FREQS[0]))
+#define FREQ_COUNT     (sizeof(FREQS) / sizeof(FREQS[0]))
+#define FREQ_IDX_CUSTOM (FREQ_COUNT - 1)
 
 /* ── Scene / view IDs ─────────────────────────────────────────────────────── */
 
-typedef enum { SceneFreqMenu = 0, SceneTrack, SceneCount } TrackerScene;
-typedef enum { ViewMenu = 0, ViewTrack }                   TrackerView;
+typedef enum { SceneFreqMenu = 0, SceneCustomFreq, SceneTrack, SceneCount } TrackerScene;
+typedef enum { ViewMenu = 0, ViewCustomFreq, ViewTrack }                    TrackerView;
 
 typedef enum {
-    EvtTick    = 0,
-    EvtBack    = 1,
-    EvtFreqSel = 100,  /* +index */
+    EvtTick          = 0,
+    EvtBack          = 1,
+    EvtToggleGraph   = 2,
+    EvtFreqSel       = 100,  /* +index */
+    EvtCustomFreqSet = 200,
 } TrackerEvt;
 
 /* ── View model ───────────────────────────────────────────────────────────── */
@@ -55,6 +63,10 @@ typedef enum {
 typedef struct {
     float    rssi;
     uint32_t freq_hz;
+    /* rolling graph */
+    float    hist[HIST_LEN];
+    uint8_t  hist_head;
+    bool     graph_mode;
 } TrackModel;
 
 /* ── App state ────────────────────────────────────────────────────────────── */
@@ -64,6 +76,7 @@ typedef struct {
     ViewDispatcher*       vd;
     SceneManager*         sm;
     Submenu*              menu;
+    NumberInput*          num_input;
     View*                 track_view;
     NotificationApp*      notif;
     FuriTimer*            timer;
@@ -75,18 +88,14 @@ typedef struct {
     bool     hw_on;
 } TrackerApp;
 
-/* ── Beep notification sequence ───────────────────────────────────────────── */
+/* ── Beep ─────────────────────────────────────────────────────────────────── */
 
-static const NotificationMessage _beep_on  = {
-    .type = NotificationMessageTypeSoundOn,
-    .data.sound = {.frequency = 1200.0f, .volume = 0.5f}};
-static const NotificationMessage _beep_wait = {
-    .type = NotificationMessageTypeDelay, .data.delay.length = 14};
+static const NotificationMessage _beep_on  = {.type = NotificationMessageTypeSoundOn,  .data.sound = {.frequency = 1200.0f, .volume = 0.5f}};
+static const NotificationMessage _beep_w   = {.type = NotificationMessageTypeDelay,    .data.delay.length = 14};
 static const NotificationMessage _beep_off = {.type = NotificationMessageTypeSoundOff};
+static const NotificationSequence BEEP = {&_beep_on, &_beep_w, &_beep_off, NULL};
 
-static const NotificationSequence BEEP = {&_beep_on, &_beep_wait, &_beep_off, NULL};
-
-/* ── Hardware helpers ─────────────────────────────────────────────────────── */
+/* ── Hardware ─────────────────────────────────────────────────────────────── */
 
 static void hw_start(TrackerApp* app) {
     subghz_devices_reset(app->radio);
@@ -103,7 +112,7 @@ static void hw_stop(TrackerApp* app) {
     app->hw_on = false;
 }
 
-/* ── Timer callback ───────────────────────────────────────────────────────── */
+/* ── Timer ────────────────────────────────────────────────────────────────── */
 
 static void poll_timer_cb(void* ctx) {
     TrackerApp* app = ctx;
@@ -116,11 +125,6 @@ static void poll_timer_cb(void* ctx) {
 
 static void track_draw_cb(Canvas* canvas, void* mdl) {
     TrackModel* m = mdl;
-
-    float pct = (m->rssi - RSSI_FLOOR) / (RSSI_CEIL - RSSI_FLOOR);
-    if(pct < 0.0f) pct = 0.0f;
-    if(pct > 1.0f) pct = 1.0f;
-
     char buf[40];
     canvas_clear(canvas);
 
@@ -134,45 +138,85 @@ static void track_draw_cb(Canvas* canvas, void* mdl) {
     snprintf(buf, sizeof(buf), "%.2f MHz", (double)mhz);
     canvas_draw_str_aligned(canvas, 64, 13, AlignCenter, AlignTop, buf);
 
-    /* Bar outline (3..124 wide, 22..37 tall) */
-    const uint8_t BX = 3, BY = 22, BW = 122, BH = 15;
-    canvas_draw_frame(canvas, BX, BY, BW, BH);
+    float pct = (m->rssi - RSSI_FLOOR) / (RSSI_CEIL - RSSI_FLOOR);
+    if(pct < 0.0f) pct = 0.0f;
+    if(pct > 1.0f) pct = 1.0f;
 
-    /* Bar fill */
-    int fill = (int)(pct * (float)(BW - 2));
-    if(fill > 0)
-        canvas_draw_box(canvas, BX + 1, BY + 1, (uint8_t)fill, BH - 2);
+    if(!m->graph_mode) {
+        /* ── Bar view ── */
+        const uint8_t BX = 3, BY = 22, BW = 122, BH = 15;
+        canvas_draw_frame(canvas, BX, BY, BW, BH);
+        int fill = (int)(pct * (float)(BW - 2));
+        if(fill > 0) canvas_draw_box(canvas, BX + 1, BY + 1, (uint8_t)fill, BH - 2);
 
-    /* Percentage label — white on filled side, black on empty side */
-    snprintf(buf, sizeof(buf), "%d%%", (int)(pct * 100.0f));
-    if(fill > (BW - 2) / 2)
+        snprintf(buf, sizeof(buf), "%d%%", (int)(pct * 100.0f));
+        if(fill > (BW - 2) / 2) canvas_set_color(canvas, ColorWhite);
+        canvas_draw_str_aligned(canvas, 64, BY + 4, AlignCenter, AlignTop, buf);
+        canvas_set_color(canvas, ColorBlack);
+
+        canvas_set_font(canvas, FontPrimary);
+        snprintf(buf, sizeof(buf), "%.1f dBm", (double)m->rssi);
+        canvas_draw_str_aligned(canvas, 64, 41, AlignCenter, AlignTop, buf);
+
+        canvas_set_font(canvas, FontSecondary);
+        const char* lbl;
+        if     (m->rssi > -50.0f) lbl = "[ VERY STRONG ]";
+        else if(m->rssi > -65.0f) lbl = "[  STRONG  ]";
+        else if(m->rssi > -80.0f) lbl = "[  FAIR  ]";
+        else if(m->rssi > -95.0f) lbl = "[  WEAK  ]";
+        else                       lbl = "[  NO SIGNAL  ]";
+        canvas_draw_str_aligned(canvas, 64, 53, AlignCenter, AlignTop, lbl);
+
+        canvas_draw_str_aligned(canvas, 64, 63, AlignCenter, AlignTop, "[OK]:graph  [BACK]:freq");
+
+    } else {
+        /* ── Graph view ── */
+        /* Current dBm + bar on top */
+        snprintf(buf, sizeof(buf), "%.1f dBm", (double)m->rssi);
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(canvas, 64, 13, AlignCenter, AlignTop, buf);
+
+        /* Overwrite freq with combined line */
         canvas_set_color(canvas, ColorWhite);
-    canvas_draw_str_aligned(canvas, 64, BY + 4, AlignCenter, AlignTop, buf);
-    canvas_set_color(canvas, ColorBlack);
+        canvas_draw_box(canvas, 0, 11, 128, 10);
+        canvas_set_color(canvas, ColorBlack);
+        snprintf(buf, sizeof(buf), "%.2f MHz  %.1f dBm", (double)mhz, (double)m->rssi);
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(canvas, 64, 13, AlignCenter, AlignTop, buf);
 
-    /* dBm value */
-    canvas_set_font(canvas, FontPrimary);
-    snprintf(buf, sizeof(buf), "%.1f dBm", (double)m->rssi);
-    canvas_draw_str_aligned(canvas, 64, 41, AlignCenter, AlignTop, buf);
+        /* Graph area: x=0..127, y=22..58 (36px tall) */
+        const uint8_t GX = 0, GY = 22, GW = 128, GH = 36;
+        canvas_draw_frame(canvas, GX, GY, GW, GH);
 
-    /* Signal-strength label */
-    canvas_set_font(canvas, FontSecondary);
-    const char* lbl;
-    if     (m->rssi > -50.0f) lbl = "[ VERY STRONG ]";
-    else if(m->rssi > -65.0f) lbl = "[  STRONG  ]";
-    else if(m->rssi > -80.0f) lbl = "[  FAIR  ]";
-    else if(m->rssi > -95.0f) lbl = "[  WEAK  ]";
-    else                       lbl = "[  NO SIGNAL  ]";
-    canvas_draw_str_aligned(canvas, 64, 53, AlignCenter, AlignTop, lbl);
+        /* Draw 64 samples, 2px wide each */
+        for(uint8_t i = 0; i < HIST_LEN; i++) {
+            uint8_t sample_idx = (uint8_t)((m->hist_head + i) % HIST_LEN);
+            float r = m->hist[sample_idx];
+            float p = (r - RSSI_FLOOR) / (RSSI_CEIL - RSSI_FLOOR);
+            if(p < 0.0f) p = 0.0f;
+            if(p > 1.0f) p = 1.0f;
+            uint8_t bar_h = (uint8_t)(p * (float)(GH - 2));
+            if(bar_h > 0) {
+                uint8_t bx = GX + 1 + i * 2;
+                canvas_draw_box(canvas, bx, GY + GH - 1 - bar_h, 2, bar_h);
+            }
+        }
 
-    canvas_draw_str_aligned(canvas, 64, 63, AlignCenter, AlignTop, "[BACK] change freq");
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(canvas, 64, 63, AlignCenter, AlignTop, "[OK]:bar  [BACK]:freq");
+    }
 }
 
 /* ── Track view: input ────────────────────────────────────────────────────── */
 
 static bool track_input_cb(InputEvent* ev, void* ctx) {
     TrackerApp* app = ctx;
-    if(ev->type == InputTypeShort && ev->key == InputKeyBack) {
+    if(ev->type != InputTypeShort) return false;
+    if(ev->key == InputKeyOk) {
+        view_dispatcher_send_custom_event(app->vd, EvtToggleGraph);
+        return true;
+    }
+    if(ev->key == InputKeyBack) {
         view_dispatcher_send_custom_event(app->vd, EvtBack);
         return true;
     }
@@ -197,12 +241,16 @@ static void scene_freq_menu_on_enter(void* ctx) {
 
 static bool scene_freq_menu_on_event(void* ctx, SceneManagerEvent ev) {
     TrackerApp* app = ctx;
-    if(ev.type == SceneManagerEventTypeCustom) {
-        if(ev.event >= EvtFreqSel && ev.event < EvtFreqSel + FREQ_COUNT) {
-            app->freq_hz = FREQS[ev.event - EvtFreqSel].hz;
+    if(ev.type != SceneManagerEventTypeCustom) return false;
+    if(ev.event >= EvtFreqSel && ev.event < EvtFreqSel + FREQ_COUNT) {
+        uint32_t idx = ev.event - EvtFreqSel;
+        if(idx == FREQ_IDX_CUSTOM) {
+            scene_manager_next_scene(app->sm, SceneCustomFreq);
+        } else {
+            app->freq_hz = FREQS[idx].hz;
             scene_manager_next_scene(app->sm, SceneTrack);
-            return true;
         }
+        return true;
     }
     return false;
 }
@@ -210,6 +258,36 @@ static bool scene_freq_menu_on_event(void* ctx, SceneManagerEvent ev) {
 static void scene_freq_menu_on_exit(void* ctx) {
     TrackerApp* app = ctx;
     submenu_reset(app->menu);
+}
+
+/* ── Scene: CustomFreq ────────────────────────────────────────────────────── */
+
+static void custom_freq_cb(void* ctx, int32_t value) {
+    TrackerApp* app = ctx;
+    app->freq_hz = (uint32_t)value * 1000u; /* kHz → Hz */
+    view_dispatcher_send_custom_event(app->vd, EvtCustomFreqSet);
+}
+
+static void scene_custom_freq_on_enter(void* ctx) {
+    TrackerApp* app = ctx;
+    int32_t current_khz = (app->freq_hz > 0) ? (int32_t)(app->freq_hz / 1000u) : 433920;
+    number_input_set_header_text(app->num_input, "Frequency (kHz)");
+    number_input_set_result_callback(
+        app->num_input, custom_freq_cb, app, current_khz, 300000, 928000);
+    view_dispatcher_switch_to_view(app->vd, ViewCustomFreq);
+}
+
+static bool scene_custom_freq_on_event(void* ctx, SceneManagerEvent ev) {
+    TrackerApp* app = ctx;
+    if(ev.type == SceneManagerEventTypeCustom && ev.event == EvtCustomFreqSet) {
+        scene_manager_next_scene(app->sm, SceneTrack);
+        return true;
+    }
+    return false;
+}
+
+static void scene_custom_freq_on_exit(void* ctx) {
+    UNUSED(ctx);
 }
 
 /* ── Scene: Track ─────────────────────────────────────────────────────────── */
@@ -223,8 +301,11 @@ static void scene_track_on_enter(void* ctx) {
         app->track_view,
         TrackModel* model,
         {
-            model->rssi    = RSSI_FLOOR;
-            model->freq_hz = app->freq_hz;
+            model->rssi      = RSSI_FLOOR;
+            model->freq_hz   = app->freq_hz;
+            model->hist_head = 0;
+            model->graph_mode = false;
+            for(uint8_t i = 0; i < HIST_LEN; i++) model->hist[i] = RSSI_FLOOR;
         },
         false);
 
@@ -244,18 +325,28 @@ static bool scene_track_on_event(void* ctx, SceneManagerEvent ev) {
             {
                 model->rssi    = app->last_rssi;
                 model->freq_hz = app->freq_hz;
+                /* push to history ring */
+                model->hist[model->hist_head] = app->last_rssi;
+                model->hist_head = (uint8_t)((model->hist_head + 1) % HIST_LEN);
             },
             true);
 
-        /* Beep cadence: faster as signal is stronger */
         uint32_t interval = 0;
         float r = app->last_rssi;
         if     (r > -50.0f) interval = 1;
         else if(r > -65.0f) interval = 3;
         else if(r > -80.0f) interval = 7;
-
         if(interval && (app->tick_count % interval == 0))
             notification_message(app->notif, &BEEP);
+        return true;
+    }
+
+    if(ev.event == EvtToggleGraph) {
+        with_view_model(
+            app->track_view,
+            TrackModel* model,
+            { model->graph_mode = !model->graph_mode; },
+            true);
         return true;
     }
 
@@ -272,19 +363,22 @@ static void scene_track_on_exit(void* ctx) {
     hw_stop(app);
 }
 
-/* ── Scene handler tables ─────────────────────────────────────────────────── */
+/* ── Scene tables ─────────────────────────────────────────────────────────── */
 
 static const AppSceneOnEnterCallback ON_ENTER[SceneCount] = {
-    [SceneFreqMenu] = scene_freq_menu_on_enter,
-    [SceneTrack]    = scene_track_on_enter,
+    [SceneFreqMenu]   = scene_freq_menu_on_enter,
+    [SceneCustomFreq] = scene_custom_freq_on_enter,
+    [SceneTrack]      = scene_track_on_enter,
 };
 static const AppSceneOnEventCallback ON_EVENT[SceneCount] = {
-    [SceneFreqMenu] = scene_freq_menu_on_event,
-    [SceneTrack]    = scene_track_on_event,
+    [SceneFreqMenu]   = scene_freq_menu_on_event,
+    [SceneCustomFreq] = scene_custom_freq_on_event,
+    [SceneTrack]      = scene_track_on_event,
 };
 static const AppSceneOnExitCallback ON_EXIT[SceneCount] = {
-    [SceneFreqMenu] = scene_freq_menu_on_exit,
-    [SceneTrack]    = scene_track_on_exit,
+    [SceneFreqMenu]   = scene_freq_menu_on_exit,
+    [SceneCustomFreq] = scene_custom_freq_on_exit,
+    [SceneTrack]      = scene_track_on_exit,
 };
 static const SceneManagerHandlers SM_HANDLERS = {
     .on_enter_handlers = ON_ENTER,
@@ -299,7 +393,6 @@ static bool vd_nav_cb(void* ctx) {
     TrackerApp* app = ctx;
     return scene_manager_handle_back_event(app->sm);
 }
-
 static bool vd_custom_cb(void* ctx, uint32_t event) {
     TrackerApp* app = ctx;
     return scene_manager_handle_custom_event(app->sm, event);
@@ -326,11 +419,12 @@ static TrackerApp* tracker_alloc(void) {
 
     app->sm = scene_manager_alloc(&SM_HANDLERS, app);
 
-    /* Submenu */
     app->menu = submenu_alloc();
     view_dispatcher_add_view(app->vd, ViewMenu, submenu_get_view(app->menu));
 
-    /* Track view */
+    app->num_input = number_input_alloc();
+    view_dispatcher_add_view(app->vd, ViewCustomFreq, number_input_get_view(app->num_input));
+
     app->track_view = view_alloc();
     view_set_draw_callback(app->track_view, track_draw_cb);
     view_set_input_callback(app->track_view, track_input_cb);
@@ -349,8 +443,10 @@ static void tracker_free(TrackerApp* app) {
     furi_timer_free(app->timer);
 
     view_dispatcher_remove_view(app->vd, ViewMenu);
+    view_dispatcher_remove_view(app->vd, ViewCustomFreq);
     view_dispatcher_remove_view(app->vd, ViewTrack);
     submenu_free(app->menu);
+    number_input_free(app->num_input);
     view_free(app->track_view);
 
     scene_manager_free(app->sm);
